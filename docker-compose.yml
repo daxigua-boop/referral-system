@@ -1,0 +1,49 @@
+# One command to run the whole stack: `docker compose up --build`
+#
+# Postgres is used here rather than the SQLite default, so the composed stack
+# matches what a real deployment would look like.
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: referral
+      POSTGRES_PASSWORD: referral
+      POSTGRES_DB: referral
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U referral -d referral"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    ports:
+      - "5432:5432"
+
+  api:
+    build: ./backend
+    environment:
+      DATABASE_URL: postgresql+asyncpg://referral:referral@db:5432/referral
+      PUBLIC_APP_URL: http://localhost:3000
+      ENVIRONMENT: docker
+      DEBUG: "false"
+      # Allow the containerised frontend origin through CORS.
+      CORS_ORIGINS: '["http://localhost:3000","http://localhost:5173"]'
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+
+  web:
+    build:
+      context: ./frontend
+      args:
+        VITE_API_BASE_URL: http://localhost:8000
+    depends_on:
+      - api
+    ports:
+      - "3000:80"
+
+volumes:
+  pgdata:
