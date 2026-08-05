@@ -12,7 +12,7 @@ from httpx import AsyncClient
 
 from app.core.config import settings
 from app.core.security import hash_password, verify_password
-from tests.conftest import DEFAULT_PASSWORD, create_user, login, sign_out
+from tests.conftest import DEFAULT_PASSWORD, create_user, login, sign_in_as, sign_out
 
 
 class TestPasswordHashing:
@@ -287,6 +287,38 @@ class TestSessionLifecycle:
         second = client.cookies[settings.session_cookie_name]
 
         assert first != second
+
+    async def test_revoke_all_for_user_only_affects_that_user(
+        self, client: AsyncClient, db_session
+    ) -> None:
+        """The "sign out everywhere" primitive revokes one user's sessions only.
+
+        `revoke_all_for_user` has no endpoint behind it yet - the README lists it
+        as the operation a password change would need - so the only thing
+        keeping it from silently rotting is a test that pins what it does:
+        every live session for the target user dies, nobody else's does.
+        """
+        from datetime import UTC, datetime
+
+        from sqlalchemy import select
+
+        from app.models.session import Session
+        from app.repositories.session_repository import SessionRepository
+
+        alice = await create_user(client, "Alice", "alice@example.com")
+        await sign_in_as(client, "alice@example.com")  # a second live session for Alice
+        bob = await create_user(client, "Bob", "bob@example.com")  # client is now Bob
+
+        await SessionRepository(db_session).revoke_all_for_user(alice["id"], now=datetime.now(UTC))
+
+        rows = (await db_session.execute(select(Session))).scalars().all()
+        alice_sessions = [row for row in rows if row.user_id == alice["id"]]
+        bob_sessions = [row for row in rows if row.user_id == bob["id"]]
+
+        assert alice_sessions, "expected Alice to hold live sessions"
+        assert all(row.revoked_at is not None for row in alice_sessions)
+        assert bob_sessions, "expected Bob to hold a live session"
+        assert all(row.revoked_at is None for row in bob_sessions)
 
 
 class TestSessionTokenStorage:

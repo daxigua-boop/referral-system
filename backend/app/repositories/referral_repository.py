@@ -4,7 +4,9 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.models.credit_transaction import CreditTransaction
 from app.models.referral import Referral
+from app.models.user import User
 
 
 class ReferralRepository:
@@ -44,16 +46,59 @@ class ReferralRepository:
         stmt = select(func.count()).select_from(Referral).where(Referral.inviter_id == inviter_id)
         return int((await self._session.execute(stmt)).scalar_one())
 
-    async def top_inviters(self, limit: int = 10) -> list[tuple[str, int]]:
-        """(inviter_id, referral_count) ordered desc - powers the leaderboard."""
-        stmt = (
-            select(Referral.inviter_id, func.count(Referral.id).label("total"))
+    async def top_inviters(self, limit: int = 10) -> list[tuple[str, str, int, int]]:
+        """The leaderboard, as ``(user_id, name, referral_count, total_earned)``.
+
+        Deliberately one query rather than a ranking followed by a lookup per
+        row. The obvious version - rank inviters, then fetch each user and each
+        balance - costs ``1 + 2N`` sequential round trips for an endpoint that is
+        public, uncached and on the landing page, so its cost grows with the
+        leaderboard size for no reason.
+
+        The two aggregates are computed in separate subqueries and joined to
+        ``users`` rather than joined directly: counting referrals and summing
+        ledger rows in the same ``GROUP BY`` would multiply the two child tables
+        together and inflate both numbers.
+
+        The join to the referral counts is inner, which is what keeps the
+        semantics of a leaderboard - only users who actually referred somebody
+        appear - while the join to earnings is outer, because credits can be
+        spent back down to nothing without unmaking the referral.
+        """
+        referral_counts = (
+            select(
+                Referral.inviter_id.label("user_id"),
+                func.count(Referral.id).label("referrals"),
+            )
             .group_by(Referral.inviter_id)
-            .order_by(func.count(Referral.id).desc())
+            .subquery()
+        )
+        earnings = (
+            select(
+                CreditTransaction.user_id.label("user_id"),
+                func.coalesce(func.sum(CreditTransaction.amount), 0).label("earned"),
+            )
+            .where(CreditTransaction.amount > 0)
+            .group_by(CreditTransaction.user_id)
+            .subquery()
+        )
+
+        stmt = (
+            select(
+                User.id,
+                User.name,
+                referral_counts.c.referrals,
+                func.coalesce(earnings.c.earned, 0),
+            )
+            .join(referral_counts, referral_counts.c.user_id == User.id)
+            .outerjoin(earnings, earnings.c.user_id == User.id)
+            # created_at breaks ties so the ranking is stable between calls
+            # instead of depending on whatever order the engine happens to emit.
+            .order_by(referral_counts.c.referrals.desc(), User.created_at.asc())
             .limit(limit)
         )
         rows = (await self._session.execute(stmt)).all()
-        return [(row[0], int(row[1])) for row in rows]
+        return [(row[0], row[1], int(row[2]), int(row[3])) for row in rows]
 
     async def count_all(self) -> int:
         stmt = select(func.count()).select_from(Referral)

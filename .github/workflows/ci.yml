@@ -38,11 +38,8 @@ jobs:
         run: uv run ruff format --check .
 
       - name: Type check (mypy)
-        # Advisory for now: the codebase is fully annotated, but mypy's strict
-        # mode against SQLAlchemy 2.0 mapped attributes still reports noise that
-        # is not worth suppressing inline. Promote to a hard gate once the
-        # remaining ignores are triaged.
-        continue-on-error: true
+        # A hard gate, matching `make typecheck`: the codebase type-checks clean,
+        # so letting it fail silently here would only let that decay unnoticed.
         run: uv run mypy app
 
       - name: Tests
@@ -80,20 +77,27 @@ jobs:
         run: uv sync --all-extras --dev
 
       # Smoke test that the app boots and its schema applies on the database
-      # engine we actually deploy with, not just on SQLite.
+      # engine we actually deploy with, not just on SQLite. The referral is
+      # exercised too, because the ledger's `SELECT ... FOR UPDATE` is a no-op on
+      # SQLite and only really runs here.
       - name: Boot against Postgres
         env:
           DATABASE_URL: postgresql+asyncpg://referral:referral@localhost:5432/referral_test
         run: |
+          set -euo pipefail
           uv run uvicorn app.main:app --port 8000 &
           for i in $(seq 1 20); do
-            curl -sf http://localhost:8000/health && break
+            if curl -sf http://localhost:8000/health; then break; fi
             sleep 1
           done
           curl -sf http://localhost:8000/health
-          curl -sf -X POST http://localhost:8000/api/v1/users \
+          code=$(curl -sf -X POST http://localhost:8000/api/v1/users \
             -H 'Content-Type: application/json' \
-            -d '{"name":"CI","email":"ci@example.com"}'
+            -d '{"name":"CI","email":"ci@example.com","password":"ci-smoke-password"}' \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["referral_code"])')
+          curl -sf -X POST "http://localhost:8000/api/v1/referrals/code/${code}/accept" \
+            -H 'Content-Type: application/json' \
+            -d '{"name":"CI Invitee","email":"ci-invitee@example.com","password":"ci-smoke-password"}'
 
   frontend:
     name: Frontend (lint, build)

@@ -1,5 +1,9 @@
 """Unit tests for the pure helpers - no database involved."""
 
+import re
+from pathlib import Path
+
+from app.core.config import settings
 from app.utils.code import CODE_ALPHABET, generate_referral_code, normalize_referral_code
 from app.utils.email import normalize_email
 
@@ -49,3 +53,24 @@ class TestEmailNormalization:
             "AL.ICE+abuse@googlemail.com",
         ]
         assert len({normalize_email(v) for v in variants}) == 1
+
+
+class TestFrontendMirror:
+    """The SPA mirrors backend policy for its password field's `minLength`.
+
+    The backend is the source of truth and re-validates every submission, so a
+    mismatch is never a security hole - but it is a silent UX lie ("at least 8
+    characters" from a server that requires 10). A constant copied by hand has no
+    way to notice when the two sides drift, so this test pins the mirror to the
+    config. It is the same *structural* technique as the constraint-name test in
+    ``test_integrity.py``: assert the seam, not just the behaviour.
+    """
+
+    def test_password_min_length_matches_backend_config(self) -> None:
+        ui_source = (
+            Path(__file__).resolve().parents[2] / "frontend" / "src" / "components" / "ui.tsx"
+        )
+        match = re.search(r"PASSWORD_MIN_LENGTH\s*=\s*(\d+)", ui_source.read_text())
+
+        assert match, f"expected PASSWORD_MIN_LENGTH in {ui_source}"
+        assert int(match.group(1)) == settings.password_min_length

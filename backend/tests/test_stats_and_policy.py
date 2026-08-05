@@ -2,6 +2,8 @@
 
 import pytest
 from httpx import AsyncClient
+from sqlalchemy import event
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.services.reward_policy import RewardDecision, TieredRewardPolicy
 from tests.conftest import accept_invite, create_user, sign_out
@@ -69,6 +71,80 @@ class TestStats:
         await create_user(client, "Alice", "alice@example.com")
 
         assert (await client.get("/api/v1/stats/leaderboard")).json() == []
+
+    async def test_leaderboard_totals_are_not_inflated_by_the_join(
+        self, client: AsyncClient
+    ) -> None:
+        """Two referrals must read as 2 referrals and 200 credits, not 4 and 400.
+
+        The board joins a referral count to a ledger sum. Aggregating both in one
+        ``GROUP BY`` would multiply the child tables together, so an inviter with
+        N referrals and N ledger rows would report N*N of each. The numbers only
+        stay right because the two aggregates are computed separately, which is
+        precisely what this asserts.
+        """
+        alice = await create_user(client, "Alice", "alice@example.com")
+        await accept_invite(client, alice["referral_code"], "C", "c@example.com")
+        await accept_invite(client, alice["referral_code"], "D", "d@example.com")
+
+        board = (await client.get("/api/v1/stats/leaderboard")).json()
+
+        assert board[0]["successful_referrals"] == 2
+        assert board[0]["total_earned"] == 200
+
+    async def test_leaderboard_ranking_is_stable_between_calls(self, client: AsyncClient) -> None:
+        """Inviters tied on count must not shuffle from one request to the next.
+
+        Without an explicit tie-break the order is whatever the engine emits, so
+        a tied leaderboard could reorder on every refresh.
+        """
+        alice = await create_user(client, "Alice", "alice@example.com")
+        bob = await create_user(client, "Bob", "bob@example.com")
+        await accept_invite(client, alice["referral_code"], "C", "c@example.com")
+        await accept_invite(client, bob["referral_code"], "D", "d@example.com")
+
+        first = (await client.get("/api/v1/stats/leaderboard")).json()
+        second = (await client.get("/api/v1/stats/leaderboard")).json()
+
+        assert [entry["user_id"] for entry in first] == [entry["user_id"] for entry in second]
+
+    async def test_leaderboard_cost_does_not_grow_with_its_length(
+        self,
+        client: AsyncClient,
+        session_factory: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """The endpoint must issue the same number of queries for 1 or 5 inviters.
+
+        This is a performance *guarantee*, not a micro-optimisation: the previous
+        implementation ranked inviters and then fetched each user and each balance
+        individually, so a public, uncached landing-page endpoint cost 1 + 2N
+        round trips. Counting statements is the only way to stop that regressing -
+        the response body looks identical either way.
+        """
+        statements: list[str] = []
+
+        @event.listens_for(session_factory.kw["bind"].sync_engine, "before_cursor_execute")
+        def _record(conn, cursor, statement, *args):  # type: ignore[no-untyped-def]
+            statements.append(statement)
+
+        alice = await create_user(client, "Alice", "alice@example.com")
+        await accept_invite(client, alice["referral_code"], "C", "c@example.com")
+
+        statements.clear()
+        await client.get("/api/v1/stats/leaderboard")
+        one_inviter = len(statements)
+
+        for name, email in (("Bob", "bob@"), ("Dana", "dana@"), ("Erin", "erin@")):
+            inviter = await create_user(client, name, f"{email}example.com")
+            await accept_invite(
+                client, inviter["referral_code"], f"{name}-invitee", f"i-{email}example.com"
+            )
+
+        statements.clear()
+        board = (await client.get("/api/v1/stats/leaderboard")).json()
+
+        assert len(board) == 4, "expected every inviter on the board"
+        assert len(statements) == one_inviter
 
 
 class TestRewardPolicy:

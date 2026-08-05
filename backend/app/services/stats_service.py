@@ -61,21 +61,23 @@ class StatsService:
         )
 
     async def get_leaderboard(self, limit: int = 10) -> list[LeaderboardEntry]:
-        rows = await self._referrals.top_inviters(limit=limit)
-        entries: list[LeaderboardEntry] = []
-        for user_id, count in rows:
-            user = await self._users.get_by_id(user_id)
-            if user is None:
-                continue
-            entries.append(
-                LeaderboardEntry(
-                    user_id=user.id,
-                    name=user.name,
-                    successful_referrals=count,
-                    total_earned=await self._credits.get_total_earned(user_id),
-                )
+        """Rank inviters. One query, regardless of how long the board is.
+
+        The repository returns everything the entry needs, so this method stays a
+        projection: an earlier version looked up the user and their earnings per
+        row, which made a public landing-page endpoint cost ``1 + 2N`` queries.
+        """
+        return [
+            LeaderboardEntry(
+                user_id=user_id,
+                name=name,
+                successful_referrals=referrals,
+                total_earned=total_earned,
             )
-        return entries
+            for user_id, name, referrals, total_earned in await self._referrals.top_inviters(
+                limit=limit
+            )
+        ]
 
     async def get_platform_stats(self) -> PlatformStats:
         return PlatformStats(

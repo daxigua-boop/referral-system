@@ -4,12 +4,25 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.core.config import settings
+
 
 class PaginationParams(BaseModel):
-    """Query parameters for list endpoints."""
+    """Query parameters for list endpoints.
+
+    The bounds come from settings rather than literals so the configured page
+    size is actually the one enforced: the defaults used to be hardcoded here
+    while ``default_page_size`` / ``max_page_size`` sat in config unread, which
+    meant tuning them changed nothing at all.
+    """
 
     page: int = Field(default=1, ge=1, description="1-based page number")
-    page_size: int = Field(default=20, ge=1, le=100, description="Items per page")
+    page_size: int = Field(
+        default=settings.default_page_size,
+        ge=1,
+        le=settings.max_page_size,
+        description="Items per page",
+    )
 
     @property
     def limit(self) -> int:
